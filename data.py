@@ -1,84 +1,270 @@
-import requests
+
+import streamlit as st
+import yfinance as yf
 import pandas as pd
-import datetime as dt
+from datetime import datetime, timedelta
 
-BASE = "https://financialmodelingprep.com/stable"
+st.set_page_config(
+    page_title="AI Stock Hunter",
+    page_icon="🎯",
+    layout="wide"
+)
 
-def get(path, params, api_key):
-    p = dict(params)
-    p["apikey"] = api_key
-    response = requests.get(f"{BASE}/{path}", params=p, timeout=30)
-    response.raise_for_status()
-    data = response.json()
-    if isinstance(data, dict) and data.get("Error Message"):
-        raise RuntimeError(data["Error Message"])
-    return data if isinstance(data, list) else []
+st.title("🎯 AI STOCK HUNTER")
+st.caption("Интеллектуальный мониторинг перспективных компаний")
 
-def refresh_from_fmp(api_key, min_cap, max_cap, limit=100):
-    raw = get("company-screener", {
-        "marketCapMoreThan": min_cap, "marketCapLowerThan": max_cap,
-        "priceMoreThan": 3, "isActivelyTrading": "true",
-        "exchange": "NASDAQ,NYSE", "limit": limit, "page": 0
-    }, api_key)
-    rows = []
-    for item in raw:
-        symbol = item.get("symbol")
-        if symbol:
-            rows.append({
-                "symbol": symbol, "company_name": item.get("companyName") or item.get("company"),
-                "sector": item.get("sector"), "market_cap": item.get("marketCap"),
-                "price": item.get("price"), "avg_volume": item.get("avgVolume"),
-                "cik": item.get("cik"), "exchange_name": item.get("exchangeShortName") or item.get("exchange"),
-                "updated_at": dt.datetime.now(dt.timezone.utc).isoformat(), "source_mode": "FMP"
-            })
-    df = pd.DataFrame(rows)
-    if df.empty: return df
-    fundamentals = []
-    for _, row in df.iterrows():
-        symbol = row["symbol"]
-        try:
-            inc = get("income-statement", {"symbol":symbol,"period":"annual","limit":2}, api_key)
-            bal = get("balance-sheet-statement", {"symbol":symbol,"period":"annual","limit":1}, api_key)
-            cf = get("cash-flow-statement", {"symbol":symbol,"period":"annual","limit":1}, api_key)
-            inc = sorted(inc, key=lambda z: z.get("date",""), reverse=True)
-            newest = inc[0] if inc else {}
-            prior = inc[1] if len(inc) > 1 else {}
-            revenue, prev = newest.get("revenue"), prior.get("revenue")
-            growth = revenue / prev - 1 if revenue and prev else None
-            gp = newest.get("grossProfit")
-            gm = gp / revenue if gp is not None and revenue else None
-            cash = (bal[0].get("cashAndCashEquivalents") or bal[0].get("cashAndShortTermInvestments")) if bal else None
-            debt = bal[0].get("totalDebt") if bal else None
-            ocf = cf[0].get("operatingCashFlow") if cf else None
-            runway = cash / (-ocf) * 12 if cash and ocf and ocf < 0 else (999 if cash and ocf and ocf >= 0 else None)
-            fundamentals.append({"symbol":symbol,"revenue_growth_yoy":growth,"gross_margin":gm,
-                                 "cash_runway_months":runway,"cash":cash,"total_debt":debt,"source_mode":"FMP"})
-        except Exception:
-            fundamentals.append({"symbol":symbol,"revenue_growth_yoy":None,"gross_margin":None,
-                                 "cash_runway_months":None,"source_mode":"FMP"})
-    return df.merge(pd.DataFrame(fundamentals), on="symbol", how="left")
+st.sidebar.header("Настройки")
 
-def get_fx_usd_eur():
-    try:
-        r = requests.get("https://api.frankfurter.app/latest", params={"from":"USD","to":"EUR"}, timeout=10)
-        r.raise_for_status()
-        return float(r.json()["rates"]["EUR"])
-    except Exception:
-        return None
+default_tickers = (
+    "NVDA, MSFT, AMZN, GOOGL, META, AVGO, "
+    "TSM, ASML, MELI, SHOP, CRWD, PLTR"
+)
 
-def load_demo_data():
-    # Synthetic demo securities: never confuse these with real tickers.
-    rows = [
-        ["DEMO1","Northstar Robotics (DEMO)","Industrials",850e6,18.4,1800000,.34,.48,28,180e6,90e6],
-        ["DEMO2","Vertex BioSystems (DEMO)","Healthcare",1.2e9,12.1,2100000,.62,.31,17,120e6,210e6],
-        ["DEMO3","CloudForge Software (DEMO)","Technology",1.7e9,26.8,1300000,.22,.79,40,250e6,50e6],
-        ["DEMO4","GreenGrid Storage (DEMO)","Energy",420e6,7.2,900000,.12,.24,9,25e6,140e6],
-        ["DEMO5","AeroSense Analytics (DEMO)","Technology",610e6,9.5,1100000,.41,.57,22,85e6,20e6],
-        ["DEMO6","MedNova Devices (DEMO)","Healthcare",1.9e9,31,1500000,.16,.63,30,220e6,70e6],
-        ["DEMO7","QuantumFleet Systems (DEMO)","Industrials",780e6,14.6,1250000,.28,.39,15,75e6,95e6],
-        ["DEMO8","RetailLoop Commerce (DEMO)","Consumer Cyclical",350e6,4.2,700000,-.04,.26,6,15e6,85e6],
+tickers_input = st.sidebar.text_area(
+    "Компании для анализа (тикеры)",
+    default_tickers,
+    height=130
+)
+
+period = st.sidebar.selectbox(
+    "Период анализа",
+    ["6mo", "1y", "2y", "5y"],
+    index=1
+)
+
+st.info(
+    "Данные поступают из Yahoo Finance. "
+    "Оценка является аналитическим ориентиром, "
+    "а не рекомендацией покупать акции."
+)
+
+
+def calculate_score(info, history):
+    score = 0
+    details = {}
+
+    revenue = info.get("revenueGrowth")
+    margins = info.get("profitMargins")
+    roe = info.get("returnOnEquity")
+    debt = info.get("debtToEquity")
+    pe = info.get("forwardPE")
+
+    if revenue is not None:
+        if revenue > 0.20:
+            score += 25
+        elif revenue > 0.10:
+            score += 18
+        elif revenue > 0:
+            score += 10
+        details["Рост выручки"] = f"{revenue:.1%}"
+
+    if margins is not None:
+        if margins > 0.20:
+            score += 20
+        elif margins > 0.10:
+            score += 14
+        elif margins > 0:
+            score += 7
+        details["Рентабельность"] = f"{margins:.1%}"
+
+    if roe is not None:
+        if roe > 0.20:
+            score += 15
+        elif roe > 0.10:
+            score += 10
+        elif roe > 0:
+            score += 5
+        details["ROE"] = f"{roe:.1%}"
+
+    if debt is not None:
+        if debt < 50:
+            score += 15
+        elif debt < 100:
+            score += 10
+        elif debt < 200:
+            score += 5
+        details["Долг / капитал"] = f"{debt:.1f}"
+
+    if pe is not None:
+        if 0 < pe < 25:
+            score += 10
+        elif 0 < pe < 40:
+            score += 6
+        details["Forward P/E"] = f"{pe:.1f}"
+
+    if not history.empty and len(history) >= 2:
+        price = history["Close"]
+        current = price.iloc[-1]
+        old = price.iloc[0]
+
+        momentum = (current / old - 1) * 100
+
+        if momentum > 20:
+            score += 15
+        elif momentum > 10:
+            score += 10
+        elif momentum > 0:
+            score += 5
+
+        details["Изменение цены"] = f"{momentum:.1f}%"
+
+        if len(price) >= 200:
+            average = price.tail(200).mean()
+            details["Выше средней 200 дней"] = (
+                "Да" if current > average else "Нет"
+            )
+
+    return min(score, 100), details
+
+
+if st.button("🔍 НАЧАТЬ АНАЛИЗ", type="primary"):
+
+    tickers = [
+        t.strip().upper()
+        for t in tickers_input.replace("\n", ",").split(",")
+        if t.strip()
     ]
-    return pd.DataFrame(rows, columns=["symbol","company_name","sector","market_cap","price","avg_volume",
-                                      "revenue_growth_yoy","gross_margin","cash_runway_months","cash","total_debt"]).assign(
-        source_mode="SYNTHETIC DEMO", cik=None, exchange_name="DEMO",
-        updated_at=dt.datetime.now(dt.timezone.utc).isoformat())
+
+    if not tickers:
+        st.error("Добавь хотя бы один тикер.")
+    else:
+        results = []
+        progress = st.progress(0)
+        status = st.empty()
+
+        for i, symbol in enumerate(tickers):
+            status.write(f"Анализируем {symbol}...")
+
+            try:
+                stock = yf.Ticker(symbol)
+                info = stock.info or {}
+
+                history = stock.history(
+                    period=period,
+                    auto_adjust=True
+                )
+
+                if history.empty:
+                    continue
+
+                score, details = calculate_score(
+                    info, history
+                )
+
+                current_price = float(
+                    history["Close"].iloc[-1]
+                )
+
+                results.append({
+                    "Тикер": symbol,
+                    "Компания": info.get(
+                        "longName", symbol
+                    ),
+                    "Цена": round(current_price, 2),
+                    "Валюта": info.get("currency", ""),
+                    "Оценка": score,
+                    "Рост выручки": details.get(
+                        "Рост выручки", "Нет данных"
+                    ),
+                    "Рентабельность": details.get(
+                        "Рентабельность", "Нет данных"
+                    ),
+                    "Изменение цены": details.get(
+                        "Изменение цены", "Нет данных"
+                    )
+                })
+
+            except Exception as e:
+                st.warning(
+                    f"{symbol}: данные недоступны ({e})"
+                )
+
+            progress.progress((i + 1) / len(tickers))
+
+        status.empty()
+
+        if results:
+            df = pd.DataFrame(results)
+            df = df.sort_values(
+                "Оценка", ascending=False
+            )
+
+            st.subheader("🏆 Рейтинг компаний")
+            st.dataframe(
+                df,
+                use_container_width=True,
+                hide_index=True
+            )
+
+            st.subheader("📊 Рейтинг по баллам")
+            st.bar_chart(
+                df.set_index("Тикер")["Оценка"]
+            )
+
+            st.subheader("🔎 Детальный анализ")
+
+            selected = st.selectbox(
+                "Выбери компанию",
+                df["Тикер"].tolist()
+            )
+
+            stock = yf.Ticker(selected)
+            info = stock.info or {}
+
+            history = stock.history(
+                period=period,
+                auto_adjust=True
+            )
+
+            score, details = calculate_score(
+                info, history
+            )
+
+            st.metric(
+                "Итоговая оценка",
+                f"{score}/100"
+            )
+
+            st.write(
+                "Компания:",
+                info.get("longName", selected)
+            )
+
+            st.write(
+                "Сектор:",
+                info.get("sector", "Нет данных")
+            )
+
+            st.write(
+                "Отрасль:",
+                info.get("industry", "Нет данных")
+            )
+
+            st.write("Финансовые показатели:")
+            st.json(details)
+
+            st.subheader("📈 График акций")
+            st.line_chart(history["Close"])
+
+            csv = df.to_csv(
+                index=False
+            ).encode("utf-8-sig")
+
+            st.download_button(
+                "📥 Скачать результаты CSV",
+                csv,
+                "ai_stock_hunter.csv",
+                "text/csv"
+            )
+
+        else:
+            st.error(
+                "Не удалось получить данные. "
+                "Попробуй позже или проверь тикеры."
+            )
+
+st.divider()
+st.caption(
+    "AI Stock Hunter | Аналитический инструмент. "
+    "Рыночные данные могут быть задержаны или неполны."
+)
